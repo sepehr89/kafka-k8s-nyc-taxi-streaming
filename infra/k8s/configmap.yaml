@@ -1,0 +1,22 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: taxi-config
+  namespace: taxi-streaming
+data:
+  # Kafka configuration
+  KAFKA_BOOTSTRAP_SERVERS: "kafka:9092"
+  TOPIC_TRIPS_RAW: "trips_raw"
+  
+  # Producer configuration
+  EVENTS_PER_SEC: "2"
+  CSV_PATH: "/mnt/data/nyc_taxi_sample.csv"
+  
+  # Processor configuration
+  CONSUMER_GROUP: "taxi-processor"
+  
+  # Postgres configuration
+  POSTGRES_HOST: "postgres"
+  POSTGRES_PORT: "5432"
+  POSTGRES_DB: "taxi_db"
+  POSTGRES_USER: "postgres"

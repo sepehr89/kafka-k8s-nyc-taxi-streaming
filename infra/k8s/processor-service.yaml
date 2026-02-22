@@ -1,0 +1,16 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: processor
+  namespace: taxi-streaming
+  labels:
+    app: processor
+spec:
+  type: ClusterIP
+  selector:
+    app: processor
+  ports:
+  - port: 8080
+    targetPort: 8080
+    protocol: TCP
+    name: http

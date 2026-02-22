@@ -1,0 +1,60 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: producer
+  namespace: taxi-streaming
+  labels:
+    app: producer
+    component: producer
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: producer
+  template:
+    metadata:
+      labels:
+        app: producer
+        component: producer
+    spec:
+      containers:
+      - name: producer
+        image: producer:latest
+        imagePullPolicy: Never  # For kind cluster; use local images
+        env:
+        - name: KAFKA_BOOTSTRAP_SERVERS
+          valueFrom:
+            configMapKeyRef:
+              name: taxi-config
+              key: KAFKA_BOOTSTRAP_SERVERS
+        - name: TOPIC_TRIPS_RAW
+          valueFrom:
+            configMapKeyRef:
+              name: taxi-config
+              key: TOPIC_TRIPS_RAW
+        - name: EVENTS_PER_SEC
+          valueFrom:
+            configMapKeyRef:
+              name: taxi-config
+              key: EVENTS_PER_SEC
+        - name: CSV_PATH
+          valueFrom:
+            configMapKeyRef:
+              name: taxi-config
+              key: CSV_PATH
+        resources:
+          requests:
+            cpu: "100m"
+            memory: "256Mi"
+          limits:
+            cpu: "500m"
+            memory: "512Mi"
+        volumeMounts:
+        - name: sample-data
+          mountPath: /mnt/data
+          readOnly: true
+      volumes:
+      - name: sample-data
+        configMap:
+          name: sample-data
+      restartPolicy: Always
