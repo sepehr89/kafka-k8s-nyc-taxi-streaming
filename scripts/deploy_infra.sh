@@ -1,19 +1,30 @@
 #!/bin/bash
 
-# deploy_infra.sh - Deploy infrastructure (Kafka, Postgres) via Helm
-# This script installs Kafka and Postgres using Helm charts into the kind cluster.
+# deploy_infra.sh - Deploy infrastructure (Kafka, Postgres) via Docker Compose
+# This script starts Kafka + Postgres using Docker Compose for a local dev experience.
+# Kubernetes apps (in kind) connect to these services via host.docker.internal.
 
 set -e
 
 NAMESPACE="taxi-streaming"
 
 echo "====================================="
-echo "Deploying infrastructure to Kubernetes"
+echo "Deploying infrastructure"
 echo "====================================="
 
-# Check if helm is installed
-if ! command -v helm &> /dev/null; then
-    echo "ERROR: helm is not installed. Install from https://helm.sh/"
+# Check prerequisites
+if ! command -v kubectl &> /dev/null; then
+    echo "ERROR: kubectl is not installed."
+    exit 1
+fi
+
+if ! command -v docker &> /dev/null; then
+    echo "ERROR: docker is not installed."
+    exit 1
+fi
+
+if ! command -v docker-compose &> /dev/null; then
+    echo "ERROR: docker-compose is not installed."
     exit 1
 fi
 
@@ -21,39 +32,42 @@ fi
 echo "Creating namespace '$NAMESPACE'..."
 kubectl create namespace "$NAMESPACE" --dry-run=client -o yaml | kubectl apply -f -
 
-# Add Bitnami Helm repository
-echo "Adding Bitnami Helm repository..."
-helm repo add bitnami https://charts.bitnami.com/bitnami --force-update
+# Start Docker Compose stack (Kafka + Zookeeper + Postgres)
+echo "Starting Docker Compose stack (Kafka + Postgres) on host..."
+docker compose -f infra/docker-compose.kafka-postgres.yml up -d
+echo "✓ Docker Compose stack started"
 
-# Install Kafka using Helm
-echo "Installing Kafka..."
-helm upgrade --install kafka bitnami/kafka \
-  --namespace "$NAMESPACE" \
-  --set "persistence.enabled=false" \
-  --set "controller.replicaCount=1" \
-  --set "broker.replicaCount=1" \
-  --wait \
-  --timeout 5m
+# Wait a bit for services to be healthy
+sleep 3
 
-# Install PostgreSQL using Helm
-echo "Installing PostgreSQL..."
-helm upgrade --install postgres bitnami/postgresql \
-  --namespace "$NAMESPACE" \
-  --set "auth.postgresPassword=placeholder-password-change-me" \
-  --set "primary.persistence.enabled=false" \
-  --set "primary.initdb.scripts.init\.sql=CREATE DATABASE taxi_db;" \
-  --wait \
-  --timeout 5m
+# Create/patch ConfigMap so apps in kind cluster can reach host.docker.internal
+echo "Creating/patching taxi-config ConfigMap..."
+kubectl create configmap taxi-config \
+  --from-literal=KAFKA_BOOTSTRAP_SERVERS=host.docker.internal:9092 \
+  --from-literal=TOPIC_TRIPS_RAW=trips_raw \
+  --from-literal=EVENTS_PER_SEC=2 \
+  --from-literal=CSV_PATH=/mnt/data/nyc_taxi_sample.csv \
+  --from-literal=CONSUMER_GROUP=taxi-processor \
+  --from-literal=POSTGRES_HOST=host.docker.internal \
+  --from-literal=POSTGRES_PORT=55432 \
+  --from-literal=POSTGRES_DB=taxi_db \
+  --from-literal=POSTGRES_USER=postgres \
+  -n "$NAMESPACE" --dry-run=client -o yaml | kubectl apply -f -
+
+echo "✓ ConfigMap created/patched"
 
 echo ""
 echo "✓ Infrastructure deployed successfully"
 echo ""
-echo "To check status:"
-echo "  kubectl get pods -n $NAMESPACE"
+echo "Services are running via Docker Compose:"
+echo "  • Kafka:     host.docker.internal:9092"
+echo "  • Zookeeper: host.docker.internal:2181"
+echo "  • Postgres:  host.docker.internal:55432"
 echo ""
-echo "To access Kafka:"
-echo "  kubectl port-forward -n $NAMESPACE svc/kafka 9092:9092"
+echo "To check Docker Compose status:"
+echo "  docker compose -f infra/docker-compose.kafka-postgres.yml ps"
 echo ""
-echo "To access Postgres:"
-echo "  kubectl port-forward -n $NAMESPACE svc/postgres-postgresql 5432:5432"
+echo "To view logs:"
+echo "  docker compose -f infra/docker-compose.kafka-postgres.yml logs kafka"
+echo "  docker compose -f infra/docker-compose.kafka-postgres.yml logs postgres"
 echo ""

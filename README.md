@@ -63,52 +63,82 @@ For a more detailed architecture description, see [docs/architecture.md](docs/ar
 ### Deploy to kind Cluster (5 minutes)
 
 ```bash
-# 1. Create local Kubernetes cluster
-./scripts/setup_kind.sh
+# One-command deploy (includes all steps):
+make deploy
 
-# 2. Deploy Kafka and PostgreSQL via Helm
-./scripts/deploy_infra.sh
+# Or step-by-step:
+./scripts/setup_kind.sh      # Create kind cluster
+./scripts/deploy_infra.sh    # Deploy Kafka & Postgres via Docker Compose
+./scripts/deploy_apps.sh     # Build & deploy producer/processor
+./scripts/smoke_test.sh      # Verify deployment
+```
 
-# 3. Build Docker images and deploy producer/processor apps
-./scripts/deploy_apps.sh
+### Run the Data Pipeline
 
-# 4. Verify deployment
-./scripts/smoke_test.sh
+Once deployed, the pipeline runs automatically. Open three terminals:
 
-# 5. Check logs
+**Terminal 1: Watch Producer** (reads CSV, publishes to Kafka)
+```bash
 kubectl logs -n taxi-streaming -f deployment/producer
+```
+
+**Terminal 2: Watch Processor** (consumes, validates, aggregates, writes to Postgres)
+```bash
 kubectl logs -n taxi-streaming -f deployment/processor
 ```
 
-### Query Results
-
+**Terminal 3: Query Results**
 ```bash
 # Port-forward to Postgres
 kubectl port-forward -n taxi-streaming svc/postgres-postgresql 5432:5432 &
 
-# Connect and query
-psql -h localhost -U postgres -d taxi_db
+# Connect to database (password: placeholder-password-change-me)
+psql -h localhost -U postgres -d taxi_db -c \
+  "SELECT window_start, pickup_zone_id, trip_count FROM demand_1min ORDER BY window_start DESC LIMIT 10;"
 ```
 
-**Example SQL:**
+### Query Processed Results
+
+```bash
+# Option 1: Port-forward and query via psql
+kubectl port-forward -n taxi-streaming svc/postgres-postgresql 5432:5432 &
+psql -h localhost -U postgres -d taxi_db
+
+# Option 2: Query directly from command line
+kubectl port-forward -n taxi-streaming svc/postgres-postgresql 5432:5432 > /dev/null 2>&1 &
+sleep 2
+psql -h localhost -U postgres -d taxi_db -c "SELECT window_start, pickup_zone_id, trip_count FROM demand_1min ORDER BY window_start DESC LIMIT 10;"
+```
+
+**Example SQL Queries:**
 
 ```sql
--- Minute-level demand per zone (last hour)
+-- View latest aggregated metrics
+SELECT window_start, pickup_zone_id, trip_count, updated_at
+FROM demand_1min
+ORDER BY window_start DESC, pickup_zone_id
+LIMIT 20;
+
+-- Demand per zone (last hour)
 SELECT window_start, pickup_zone_id, trip_count
 FROM demand_1min
 WHERE window_start >= NOW() - INTERVAL '1 hour'
-ORDER BY window_start DESC, pickup_zone_id;
+ORDER BY window_start DESC;
 
--- Top 5 zones by trip count in current minute
-SELECT pickup_zone_id, trip_count
+-- Top 5 zones by total trips
+SELECT pickup_zone_id, SUM(trip_count) as total_trips
 FROM demand_1min
-WHERE window_start = date_trunc('minute', NOW())
-ORDER BY trip_count DESC
+GROUP BY pickup_zone_id
+ORDER BY total_trips DESC
 LIMIT 5;
 
--- Total trips aggregated across all zones and windows
-SELECT COUNT(*) as total_windows, SUM(trip_count) as total_trips
+-- Pipeline summary
+SELECT COUNT(DISTINCT window_start) as windows_processed, 
+       SUM(trip_count) as total_trips
 FROM demand_1min;
+
+-- Last update
+SELECT MAX(updated_at) as last_update FROM demand_1min;
 ```
 
 ## Local Development (without Kubernetes)
