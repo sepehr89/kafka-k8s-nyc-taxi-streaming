@@ -1,0 +1,72 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: processor
+  namespace: taxi-streaming
+  labels:
+    app: processor
+    component: processor
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: processor
+  template:
+    metadata:
+      labels:
+        app: processor
+        component: processor
+    spec:
+      containers:
+      - name: processor
+        image: processor:latest
+        imagePullPolicy: Never  # For kind cluster; use local images
+        env:
+        - name: KAFKA_BOOTSTRAP_SERVERS
+          valueFrom:
+            configMapKeyRef:
+              name: taxi-config
+              key: KAFKA_BOOTSTRAP_SERVERS
+        - name: TOPIC_TRIPS_RAW
+          valueFrom:
+            configMapKeyRef:
+              name: taxi-config
+              key: TOPIC_TRIPS_RAW
+        - name: CONSUMER_GROUP
+          valueFrom:
+            configMapKeyRef:
+              name: taxi-config
+              key: CONSUMER_GROUP
+        - name: POSTGRES_HOST
+          valueFrom:
+            configMapKeyRef:
+              name: taxi-config
+              key: POSTGRES_HOST
+        - name: POSTGRES_PORT
+          valueFrom:
+            configMapKeyRef:
+              name: taxi-config
+              key: POSTGRES_PORT
+        - name: POSTGRES_DB
+          valueFrom:
+            configMapKeyRef:
+              name: taxi-config
+              key: POSTGRES_DB
+        - name: POSTGRES_USER
+          valueFrom:
+            configMapKeyRef:
+              name: taxi-config
+              key: POSTGRES_USER
+        - name: POSTGRES_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: taxi-secrets
+              key: POSTGRES_PASSWORD
+        resources:
+          requests:
+            cpu: "100m"
+            memory: "256Mi"
+          limits:
+            cpu: "500m"
+            memory: "512Mi"
+      restartPolicy: Always
