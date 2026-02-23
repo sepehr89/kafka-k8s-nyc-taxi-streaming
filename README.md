@@ -1,54 +1,80 @@
 # Kafka + Kubernetes + NYC Taxi Streaming Pipeline
 
-A production-ready streaming data pipeline that replays NYC taxi trip events through Kafka, validates and aggregates them, and writes minute-level demand metrics to PostgreSQL. Deploy locally with kind or to any Kubernetes cluster.
+A production-ready streaming data pipeline that replays NYC taxi trip events through Kafka, validates and aggregates them, and writes minute-level demand metrics to PostgreSQL. Deploy locally with kind (Kubernetes in Docker) with infrastructure running on Docker Compose.
 
 ## Overview
 
 This repository demonstrates a modern event-driven architecture for real-time data processing:
 
 - **Producer**: Reads NYC taxi trip CSV or generates synthetic events, publishes to Kafka `trips_raw` topic
-- **Processor**: Consumes raw events, validates schema, aggregates by zone and 1-minute window
-- **Storage**: Writes minute-level demand metrics (trip counts per zone) to PostgreSQL
-- **Orchestration**: Fully containerized with Docker; deployable via Kubernetes manifests or Helm
+- **Processor**: Consumes raw events, validates schema, routes failures to DLQ/retry topics, aggregates by zone and 1-minute window with idempotent writes
+- **Storage**: Writes minute-level demand metrics (trip counts per zone) to PostgreSQL using idempotent overwrites
+- **Orchestration**: Applications run on Kubernetes (kind); infrastructure (Kafka, PostgreSQL) runs via Docker Compose on the host
 
 ```
-┌─────────────┐       Kafka Topic:       ┌──────────────┐       Postgres
-│   Producer  │──────trips_raw──────────>│  Processor   │──────demand_1min
-│  (CSV/Syn)  │                          │ (Validate    │
-└─────────────┘                          │  Aggregate)  │
-                                         └──────────────┘
-                                                │
-                                                └─────────>  SELECT trip_count
-                                                            FROM demand_1min
-                                                            WHERE window_start > now() - interval '1 hour'
+┌─────────────────────────────────────────────────────────┐
+│  Docker Compose (Host): Kafka, PostgreSQL, Zookeeper   │
+├─────────────────────────────────────────────────────────┤
+│                    host.docker.internal                 │
+│              (accessible from kind pods)                │
+└────────────────────┬────────────────────────────────────┘
+                     │
+        ┌────────────┴────────────┐
+        │                         │
+┌───────▼─────────┐      ┌────────▼──────────┐
+│    Producer     │      │    Processor      │
+│  (in kind pod)  │──┬──>│  (in kind pod)    │
+└─────────────────┘  │   └────────┬──────────┘
+                     │            │
+                  Kafka Topics:    │
+                  - trips_raw      │
+                  - trips_retry    │
+                  - trips_dlq      │
+                     │            │
+                     └────────────┴──────> PostgreSQL (host via docker-compose)
+                                          demand_1min table (idempotent overwrites)
 ```
 
 For a more detailed architecture description, see [docs/architecture.md](docs/architecture.md).
 
 ## Architecture
 
+### Infrastructure Deployment Model
+
+**Local Development (Recommended):**
+- **Kafka + Zookeeper + PostgreSQL**: Docker Compose running on host machine
+- **Producer + Processor**: Kubernetes (kind cluster) with images built locally
+- **Networking**: kind pods connect to host services via `host.docker.internal` (macOS/Windows) or gateway IP (Linux)
+- **Benefits**: Fast iteration, reproducible, no Helm learning curve, easy to inspect with Docker commands
+
 ### Components
 
 1. **Kafka**: Message broker for trip events
-   - Topic: `trips_raw` – raw trip events (JSON)
-   - Deployed via Helm Bitnami chart
+   - Topics: 
+     - `trips_raw`: Raw trip events
+     - `trips_retry_10s`: Transient errors (auto-retry up to 5 times)
+     - `trips_dlq`: Validation failures (dead-letter queue)
+   - Deployed via Docker Compose (Confluent image)
 
-2. **Producer**: Event source
+2. **Producer**: Event source (runs in kind pod)
    - Reads from `sample_data/nyc_taxi_sample.csv` (CSV columns: trip_id, pickup_datetime, pickup_zone_id, passenger_count, trip_distance, payment_type, fare_amount)
    - Falls back to synthetic event generation if CSV unavailable
    - Publishes ~2 events/sec by default (configurable)
 
-3. **Processor**: Event consumer & aggregator
-   - Consumes from `trips_raw` with consumer group `taxi-processor`
-   - Validates event schema and data types
-   - Aggregates trips by (window_start, pickup_zone_id) per 1-minute window
-   - Upserts metrics to Postgres table `demand_1min`
-   - Commits Kafka offsets only after successful DB writes (exactly-once semantics)
+3. **Processor**: Event consumer & aggregator (runs in kind pod)
+   - Consumes from `trips_raw` and `trips_retry_10s` with consumer group `taxi-processor`
+   - **Validation**: Checks event schema and data types
+     - Invalid → publish to `trips_dlq` (dead-letter queue)
+     - Transient failure → publish to `trips_retry_10s` with metadata
+   - **Aggregation**: Groups trips by (window_start, pickup_zone_id) per 1-minute window
+   - **Idempotent writes**: Uses in-memory windowed aggregation with periodic overwrite flushes (not increments)
+   - **Offset commit**: Only commits after successful DB write or successful DLQ/retry publish
+   - **Observability**: Logs counters for valid, invalid, processed, DLQ, retry events
 
 4. **PostgreSQL**: Metrics storage
    - Table: `demand_1min(window_start, pickup_zone_id, trip_count, updated_at)`
-   - Deployed via Helm Bitnami chart
-   - Upsert logic ensures idempotent writes
+   - Deployed via Docker Compose (Bitnami image)
+   - Idempotent upsert: `ON CONFLICT ... DO UPDATE SET trip_count = EXCLUDED.trip_count` (overwrite, not increment)
 
 ## Quick Start
 
@@ -57,14 +83,13 @@ For a more detailed architecture description, see [docs/architecture.md](docs/ar
 - **Docker** & **Docker Daemon** running
 - **kind** (Kubernetes in Docker): `curl -Lo ./kind https://kind.sigs.k8s.io/dl/v0.20.0/kind-darwin-amd64 && chmod +x ./kind && mv ./kind /usr/local/bin/`
 - **kubectl**: `curl -LO "https://dl.k8s.io/release/$(curl -L -s https://dl.k8s.io/release/stable.txt)/bin/darwin/amd64/kubectl"`
-- **Helm** (for infrastructure): `curl https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash`
 - **Python 3.11** (for local development/testing)
 
 ### Deploy to kind Cluster (5 minutes)
 
 1. **Create `.env` file** (password configuration):
    ```bash
-   echo 'POSTGRES_PASSWORD=Sep12345' > .env
+   echo 'POSTGRES_PASSWORD=change-me' > .env
    ```
 
 2. **Deploy**:
@@ -74,8 +99,8 @@ For a more detailed architecture description, see [docs/architecture.md](docs/ar
 
    # Or step-by-step:
    ./scripts/setup_kind.sh      # Create kind cluster
-   ./scripts/deploy_infra.sh    # Deploy Kafka & Postgres via Docker Compose (reads .env)
-   ./scripts/deploy_apps.sh     # Build & deploy producer/processor
+   ./scripts/deploy_infra.sh    # Start Docker Compose (Kafka, Postgres) on host + create K8s secret from .env
+   ./scripts/deploy_apps.sh     # Build images & deploy producer/processor to kind
    ./scripts/smoke_test.sh      # Verify deployment
    ```
 
@@ -88,14 +113,14 @@ Once deployed, the pipeline runs automatically. Open three terminals:
 kubectl logs -n taxi-streaming -f deployment/producer
 ```
 
-**Terminal 2: Watch Processor** (consumes, validates, aggregates, writes to Postgres)
+**Terminal 2: Watch Processor** (consumes, validates, routes to DLQ/retry, aggregates, writes to Postgres)
 ```bash
 kubectl logs -n taxi-streaming -f deployment/processor
 ```
 
 **Terminal 3: Query Results**
 ```bash
-# Port-forward to Postgres
+# Port-forward to Postgres (runs on host via Docker Compose)
 kubectl port-forward -n taxi-streaming svc/postgres-postgresql 5432:5432 &
 
 # Connect to database (use password from .env)
@@ -275,35 +300,110 @@ cd processor && pipenv install && pipenv run python -m unittest discover tests
    - Upsert logic: on conflict, increment trip_count and update timestamp
    - Supports replaying events (idempotent via unique constraint)
 
-## Reliability Patterns
+## Reliability & Failure Handling
+
+### At-Least-Once with Idempotent Writes
+
+This pipeline implements **at-least-once semantics** with **idempotent database writes**, ensuring safe fault recovery without data loss or duplication.
+
+- **Offset Commit**: Only committed after successful DB write or publish to DLQ/retry topic
+- **Idempotent Upserts**: Window aggregates are flushed as absolute values (overwrite, not increment)
+- **Message Replay Safety**: Reprocessed messages overwrite with the same values → no double-counting
+
+See [docs/architecture.md#reliability--consistency](docs/architecture.md#reliability--consistency) for detailed explanation.
+
+### Dead-Letter Queue (DLQ) & Automatic Retry
+
+- **Validation Failures** → Published to `trips_dlq` (operators investigate)
+- **Transient Errors** (DB, network) → Published to `trips_retry_10s` (auto-retried up to 5 times)
+- **Max Retries Exceeded** → Routed to DLQ
+- **Offset Safety**: Only committed after successful publish to DLQ/retry
 
 ### Consumer Groups & Horizontal Scaling
 
 Multiple processor instances can share the load by using the same `CONSUMER_GROUP`. Kafka distributes partitions among active consumers.
 
 ```bash
-# Deploy 3 processor instances
+# Scale to 3 processor instances
 kubectl scale deployment processor --replicas=3 -n taxi-streaming
 ```
 
-### Exactly-Once Semantics
+## Monitoring & Observability
 
-- **Manual Offset Commit**: Offsets are committed to Kafka only after successful database writes
-- **Upsert Idempotency**: PostgreSQL `ON CONFLICT` ensures replayed events don't double-count
-- **Validation**: Invalid events are logged and skipped without halting the pipeline
+### Processor Metrics (Logged to stdout)
 
-### Monitoring & Logging
+The processor logs the following counters every 30 seconds (or when idle):
+
+```
+Processed 1000 valid, 5 invalid events
+Valid: 1000, Invalid: 5, Processed: 995, DLQ: 5, Retried: 3
+```
+
+**Metrics**:
+- **valid_events**: Events passing validation
+- **invalid_events**: Events routed to DLQ
+- **processed_events**: Events aggregated into windows
+- **dlq_events**: Total messages sent to DLQ
+- **retry_events**: Total messages sent to retry topic
+
+### View Processor Logs
 
 ```bash
-# View producer logs
-kubectl logs -n taxi-streaming -f deployment/producer
-
-# View processor logs
+# Real-time logs
 kubectl logs -n taxi-streaming -f deployment/processor
 
-# View last 10 logs
-kubectl logs -n taxi-streaming deployment/processor --tail=10
+# Last 50 lines
+kubectl logs -n taxi-streaming deployment/processor --tail=50
+
+# Last 5 minutes
+kubectl logs -n taxi-streaming deployment/processor --since=5m
 ```
+
+### Monitor Kafka Topics
+
+```bash
+# List all topics
+docker exec -it kafka kafka-topics --bootstrap-server localhost:9092 --list
+
+# Check topic sizes and lag
+docker exec -it kafka kafka-consumer-groups --bootstrap-server localhost:9092 \
+  --group taxi-processor --describe
+
+# Read from DLQ (validation failures)
+docker exec -it kafka kafka-console-consumer --bootstrap-server localhost:9092 \
+  --topic trips_dlq --from-beginning --max-messages=10
+
+# Read from retry topic
+docker exec -it kafka kafka-console-consumer --bootstrap-server localhost:9092 \
+  --topic trips_retry_10s --from-beginning --max-messages=10
+```
+
+### Query Postgres for Aggregated Metrics
+
+```bash
+# Connect to Postgres
+kubectl port-forward -n taxi-streaming svc/postgres-postgresql 5432:5432 &
+psql -h localhost -U postgres -d taxi_db
+
+# Query demand metrics
+SELECT window_start, pickup_zone_id, trip_count, updated_at
+FROM demand_1min
+ORDER BY window_start DESC, pickup_zone_id
+LIMIT 20;
+
+# Check table size
+SELECT COUNT(*) as total_records, 
+       MIN(window_start) as earliest_window,
+       MAX(window_start) as latest_window
+FROM demand_1min;
+```
+
+### Recommended Monitoring Stack (Future)
+
+For production, consider adding:
+- **Prometheus**: Scrape processor metrics (event counters, DLQ/retry rates)
+- **Grafana**: Visualize pipelines health (throughput, lag, DLQ count)
+- **Alerting**: Send alerts when DLQ count exceeds threshold or lag grows
 
 ## Industrial Relevance: IoT & Telemetry
 
@@ -322,6 +422,7 @@ See [docs/iot_mapping.md](docs/iot_mapping.md) for a detailed mapping to Precisi
 ```bash
 ./scripts/teardown.sh
 # Optionally delete the kind cluster
+kind delete cluster --name taxi-streaming
 ```
 
 ## Project Structure

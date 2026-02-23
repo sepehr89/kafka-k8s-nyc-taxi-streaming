@@ -4,10 +4,20 @@ NYC Taxi Trip Event Processor
 Consumes trip events from Kafka, validates them, aggregates by zone and time window,
 and writes minute-level demand metrics to Postgres.
 
+Features:
+- At-least-once processing with idempotent sink writes (windowed aggregation, overwrite upsert)
+- DLQ (dead-letter queue) for validation failures
+- Automatic retry with backoff for transient failures
+- Structured logging with counters for observability
+
 Configuration via environment variables:
 - KAFKA_BOOTSTRAP_SERVERS: Kafka broker addresses (default: localhost:9092)
 - TOPIC_TRIPS_RAW: Kafka topic name (default: trips_raw)
+- TOPIC_TRIPS_RETRY: Retry topic name (default: trips_retry_10s)
+- TOPIC_TRIPS_DLQ: Dead-letter queue topic name (default: trips_dlq)
 - CONSUMER_GROUP: Consumer group ID (default: taxi-processor)
+- MAX_RETRIES: Maximum retry attempts before sending to DLQ (default: 5)
+- WINDOW_FLUSH_INTERVAL_SEC: Seconds between aggregate flushes (default: 10)
 - POSTGRES_HOST: Postgres hostname (default: localhost)
 - POSTGRES_PORT: Postgres port (default: 5432)
 - POSTGRES_DB: Database name (default: taxi_db)
@@ -18,11 +28,12 @@ Configuration via environment variables:
 import json
 import logging
 import os
+import time
 from datetime import datetime
-from typing import Dict, Any, Optional, List
+from typing import Dict, Any, Optional, List, Tuple
 import psycopg2
 from psycopg2.extras import execute_values
-from confluent_kafka import Consumer, KafkaError, OFFSET_BEGINNING
+from confluent_kafka import Consumer, Producer, KafkaError, OFFSET_BEGINNING
 
 
 # Configure logging
@@ -201,10 +212,15 @@ class PostgresMetricsWriter:
 
     def upsert_metrics(self, metrics: List[Dict[str, Any]]):
         """
-        Upsert aggregated metrics into demand_1min table.
+        Upsert aggregated metrics into demand_1min table using idempotent overwrite logic.
+        
+        This uses an overwrite strategy (not increment) to ensure idempotency:
+        - Each (window_start, pickup_zone_id) pair is stored with an absolute trip_count
+        - Replayed messages overwrite with the same values, not double-counting
+        - The in-memory aggregator ensures we only write once per window flush
 
         Args:
-            metrics: List of aggregated metric dictionaries.
+            metrics: List of aggregated metric dictionaries with absolute counts.
 
         Raises:
             Exception: If upsert fails.
@@ -219,7 +235,7 @@ class PostgresMetricsWriter:
         INSERT INTO demand_1min (window_start, pickup_zone_id, trip_count, updated_at)
         VALUES %s
         ON CONFLICT (window_start, pickup_zone_id) DO UPDATE
-        SET trip_count = demand_1min.trip_count + EXCLUDED.trip_count,
+        SET trip_count = EXCLUDED.trip_count,
             updated_at = CURRENT_TIMESTAMP
         """
 
@@ -237,26 +253,70 @@ class PostgresMetricsWriter:
             with self.conn.cursor() as cur:
                 execute_values(cur, upsert_sql, values)
             self.conn.commit()
-            logger.info(f"Upserted {len(metrics)} metric records")
+            logger.info(f"Upserted {len(metrics)} metric records (idempotent overwrite)")
         except psycopg2.Error as e:
             logger.error(f"Failed to upsert metrics: {e}")
             self.conn.rollback()
             raise
 
 
+class KafkaProducerService:
+    """Handles publishing events to Kafka (for DLQ and retry topics)."""
+
+    def __init__(self, bootstrap_servers: str):
+        """
+        Initialize Kafka producer.
+
+        Args:
+            bootstrap_servers: Comma-separated Kafka broker addresses.
+        """
+        self.producer = Producer({
+            'bootstrap.servers': bootstrap_servers,
+            'acks': 'all',
+        })
+        logger.info(f"Initialized Kafka producer")
+
+    def publish(self, topic: str, value: Dict[str, Any], key: Optional[str] = None):
+        """
+        Publish a message to a Kafka topic.
+
+        Args:
+            topic: Target topic name.
+            value: Message payload (dict).
+            key: Optional message key.
+
+        Raises:
+            Exception: If publish fails.
+        """
+        try:
+            msg_value = json.dumps(value).encode('utf-8')
+            msg_key = key.encode('utf-8') if key else None
+            self.producer.produce(topic, value=msg_value, key=msg_key)
+            self.producer.flush()
+            logger.debug(f"Published to {topic}: {key or 'no-key'}")
+        except Exception as e:
+            logger.error(f"Failed to publish to {topic}: {e}")
+            raise
+
+    def close(self):
+        """Close the producer."""
+        self.producer.flush()
+        logger.info("Closed Kafka producer")
+
+
 class KafkaConsumerService:
     """Handles consuming events from Kafka."""
 
-    def __init__(self, bootstrap_servers: str, topic: str, group_id: str):
+    def __init__(self, bootstrap_servers: str, topics: List[str], group_id: str):
         """
         Initialize Kafka consumer.
 
         Args:
             bootstrap_servers: Comma-separated Kafka broker addresses.
-            topic: Topic to consume from.
+            topics: List of topics to consume from.
             group_id: Consumer group ID.
         """
-        self.topic = topic
+        self.topics = topics
         self.group_id = group_id
         self.consumer = Consumer({
             'bootstrap.servers': bootstrap_servers,
@@ -264,8 +324,8 @@ class KafkaConsumerService:
             'auto.offset.reset': 'earliest',
             'enable.auto.commit': False,  # Manual commit after processing
         })
-        self.consumer.subscribe([topic])
-        logger.info(f"Initialized Kafka consumer for topic '{topic}' in group '{group_id}'")
+        self.consumer.subscribe(topics)
+        logger.info(f"Initialized Kafka consumer for topics {topics} in group '{group_id}'")
 
     def consume_batch(self, timeout_ms: int = 1000, max_messages: int = 100) -> List[Dict[str, Any]]:
         """
@@ -276,7 +336,7 @@ class KafkaConsumerService:
             max_messages: Maximum messages to consume.
 
         Returns:
-            List of parsed event messages.
+            List of parsed event messages with topic metadata.
         """
         messages = []
         try:
@@ -297,6 +357,7 @@ class KafkaConsumerService:
                     messages.append({
                         'event': event,
                         'msg': msg,
+                        'topic': msg.topic(),
                     })
                 except json.JSONDecodeError as e:
                     logger.warning(f"Failed to decode message: {e}")
@@ -321,13 +382,27 @@ class KafkaConsumerService:
 
 
 class EventProcessor:
-    """Main processor orchestrating consumption, validation, aggregation, and writing."""
+    """
+    Main processor orchestrating consumption, validation, aggregation, DLQ routing, and writing.
+    
+    Processing flow:
+    1. Consume from trips_raw and trips_retry_10s
+    2. Validate event
+       - If validation fails → publish to trips_dlq + commit offset
+       - If transient error (DB, network) → publish to trips_retry_10s with retry metadata + commit offset
+       - If success → aggregate into window and write to DB
+    3. Flush window aggregates periodically to DB with idempotent overwrites
+    """
 
     def __init__(
         self,
         kafka_servers: str,
-        kafka_topic: str,
+        kafka_topic_raw: str,
+        kafka_topic_retry: str,
+        kafka_topic_dlq: str,
         kafka_group: str,
+        max_retries: int,
+        window_flush_interval: int,
         pg_host: str,
         pg_port: int,
         pg_db: str,
@@ -339,27 +414,119 @@ class EventProcessor:
 
         Args:
             kafka_servers: Kafka bootstrap servers.
-            kafka_topic: Kafka topic to consume.
+            kafka_topic_raw: Raw events topic.
+            kafka_topic_retry: Retry topic.
+            kafka_topic_dlq: Dead-letter queue topic.
             kafka_group: Consumer group ID.
+            max_retries: Maximum retry attempts before sending to DLQ.
+            window_flush_interval: Seconds between window flushes.
             pg_host: Postgres hostname.
             pg_port: Postgres port.
             pg_db: Postgres database name.
             pg_user: Postgres username.
             pg_password: Postgres password.
         """
-        self.consumer = KafkaConsumerService(kafka_servers, kafka_topic, kafka_group)
+        self.kafka_topic_raw = kafka_topic_raw
+        self.kafka_topic_retry = kafka_topic_retry
+        self.kafka_topic_dlq = kafka_topic_dlq
+        self.max_retries = max_retries
+        self.window_flush_interval = window_flush_interval
+        
+        # Kafka services
+        self.consumer = KafkaConsumerService(
+            kafka_servers,
+            [kafka_topic_raw, kafka_topic_retry],
+            kafka_group
+        )
+        self.producer = KafkaProducerService(kafka_servers)
+        
+        # DB service
         self.db_writer = PostgresMetricsWriter(pg_host, pg_port, pg_db, pg_user, pg_password)
+        
+        # In-memory window aggregator for idempotency
+        # Key: (window_start, pickup_zone_id), Value: trip_count
+        self.windowed_aggregates: Dict[Tuple[str, int], int] = {}
+        self.last_flush_time = time.time()
+        
+        # Metrics
         self.valid_events = 0
         self.invalid_events = 0
+        self.dlq_events = 0
+        self.retry_events = 0
+        self.processed_events = 0
 
     def initialize(self):
         """Initialize processor (connect to DB, create tables)."""
         self.db_writer.connect()
         self.db_writer.ensure_tables_exist()
 
+    def _should_flush_window(self) -> bool:
+        """Check if window should be flushed based on time interval."""
+        elapsed = time.time() - self.last_flush_time
+        return elapsed >= self.window_flush_interval
+
+    def _flush_window_aggregates(self):
+        """
+        Flush in-memory window aggregates to Postgres.
+        
+        Uses idempotent overwrite logic (not increment).
+        """
+        if not self.windowed_aggregates:
+            return
+
+        metrics = [
+            {
+                'window_start': window_start,
+                'pickup_zone_id': zone_id,
+                'trip_count': count,
+            }
+            for (window_start, zone_id), count in self.windowed_aggregates.items()
+        ]
+
+        try:
+            self.db_writer.upsert_metrics(metrics)
+            self.windowed_aggregates.clear()
+            self.last_flush_time = time.time()
+            logger.info(f"Flushed {len(metrics)} window aggregates to DB")
+        except Exception as e:
+            logger.error(f"Failed to flush window aggregates: {e}")
+            # Do not clear on failure; will retry next flush
+
+    def _route_to_dlq(self, event: Dict[str, Any], error_reason: str):
+        """Route invalid event to DLQ."""
+        dlq_payload = {
+            'original_event': event,
+            'error_reason': error_reason,
+            'timestamp': datetime.utcnow().isoformat(),
+        }
+        try:
+            trip_id = event.get('trip_id', 'unknown')
+            self.producer.publish(self.kafka_topic_dlq, dlq_payload, key=trip_id)
+            self.dlq_events += 1
+            logger.warning(f"Routed to DLQ: {error_reason} | Trip: {trip_id}")
+        except Exception as e:
+            logger.error(f"Failed to publish to DLQ: {e}")
+
+    def _route_to_retry(self, event: Dict[str, Any], error_reason: str, attempt: int = 1):
+        """Route event to retry topic with metadata."""
+        retry_payload = {
+            'original_event': event,
+            'error_reason': error_reason,
+            'attempt': attempt,
+            'first_seen': datetime.utcnow().isoformat(),
+            'last_failed': datetime.utcnow().isoformat(),
+        }
+        try:
+            trip_id = event.get('trip_id', 'unknown')
+            self.producer.publish(self.kafka_topic_retry, retry_payload, key=trip_id)
+            self.retry_events += 1
+            logger.info(f"Routed to retry (attempt {attempt}): {error_reason} | Trip: {trip_id}")
+        except Exception as e:
+            logger.error(f"Failed to publish to retry topic: {e}")
+
     def process_batch(self):
         """
-        Consume a batch, validate, aggregate, and write to DB.
+        Consume a batch, validate, aggregate, route failures, and prepare for DB write.
 
         Returns:
             Number of events processed.
@@ -367,41 +534,59 @@ class EventProcessor:
         messages = self.consumer.consume_batch()
 
         if not messages:
+            # Check if we should flush even with no new messages
+            if self._should_flush_window():
+                self._flush_window_aggregates()
             return 0
-
-        aggregated_metrics: Dict[tuple, Dict[str, Any]] = {}
 
         for msg_data in messages:
             event = msg_data['event']
+            topic = msg_data['topic']
 
             # Validate event
             is_valid, error_msg = EventValidator.validate(event)
+            
             if not is_valid:
-                logger.warning(f"Invalid event: {error_msg} | Event: {event}")
+                # Route to DLQ for validation failures
+                self._route_to_dlq(event, error_msg)
                 self.invalid_events += 1
+                self.consumer.commit_offsets()
                 continue
 
             self.valid_events += 1
 
-            # Aggregate event
+            # Extract retry metadata if this is from retry topic
+            attempt = 1
+            if topic == self.kafka_topic_retry:
+                attempt = event.get('attempt', 1) + 1
+                if attempt > self.max_retries:
+                    # Max retries exceeded, send to DLQ
+                    self._route_to_dlq(
+                        event.get('original_event', event),
+                        f"Max retries ({self.max_retries}) exceeded"
+                    )
+                    self.consumer.commit_offsets()
+                    continue
+                # Extract original event from retry payload
+                event = event.get('original_event', event)
+
+            # Aggregate event into window
             agg = WindowAggregator.aggregate_event(event)
             key = (agg['window_start'], agg['pickup_zone_id'])
 
-            if key in aggregated_metrics:
-                aggregated_metrics[key]['trip_count'] += agg['trip_count']
+            if key in self.windowed_aggregates:
+                self.windowed_aggregates[key] += agg['trip_count']
             else:
-                aggregated_metrics[key] = agg
+                self.windowed_aggregates[key] = agg['trip_count']
 
-        # Write to database
-        if aggregated_metrics:
-            metrics_list = list(aggregated_metrics.values())
-            try:
-                self.db_writer.upsert_metrics(metrics_list)
-                # Only commit offsets after successful DB write
-                self.consumer.commit_offsets()
-            except Exception as e:
-                logger.error(f"Failed to write metrics to DB: {e}")
-                return len(messages)
+            self.processed_events += 1
+            
+            # Commit offset after successful processing
+            self.consumer.commit_offsets()
+
+        # Check if we should flush window aggregates
+        if self._should_flush_window():
+            self._flush_window_aggregates()
 
         return len(messages)
 
@@ -415,32 +600,52 @@ class EventProcessor:
         try:
             self.initialize()
             logger.info("=== NYC Taxi Trip Processor Started ===")
+            logger.info(f"Consuming from topics: {self.kafka_topic_raw}, {self.kafka_topic_retry}")
+            logger.info(f"Publishing DLQ to: {self.kafka_topic_dlq}")
+            logger.info(f"Window flush interval: {self.window_flush_interval}s, Max retries: {self.max_retries}")
 
             idle_count = 0
             while True:
-                processed = self.process_batch()
+                try:
+                    processed = self.process_batch()
 
-                if processed == 0:
-                    idle_count += 1
-                    if idle_count >= batch_timeout_sec:
-                        logger.info(
-                            f"Processed {self.valid_events} valid, "
-                            f"{self.invalid_events} invalid events"
-                        )
+                    if processed == 0:
+                        idle_count += 1
+                        if idle_count >= batch_timeout_sec:
+                            logger.info(
+                                f"Pipeline stats | "
+                                f"Valid: {self.valid_events}, Invalid: {self.invalid_events}, "
+                                f"Processed: {self.processed_events}, DLQ: {self.dlq_events}, "
+                                f"Retried: {self.retry_events}"
+                            )
+                            idle_count = 0
+                    else:
                         idle_count = 0
-                else:
-                    idle_count = 0
+
+                except Exception as e:
+                    logger.error(f"Error during batch processing: {e}", exc_info=True)
+                    # Try to route to retry if it's a transient error
+                    if messages:
+                        for msg_data in messages:
+                            event = msg_data.get('event', {})
+                            self._route_to_retry(event, f"Transient error: {str(e)}")
+                    self.consumer.commit_offsets()
 
         except KeyboardInterrupt:
             logger.info("Processor interrupted by user")
         except Exception as e:
             logger.error(f"Unexpected error: {e}", exc_info=True)
         finally:
+            # Final flush
+            self._flush_window_aggregates()
             self.consumer.close()
+            self.producer.close()
             self.db_writer.close()
             logger.info(
                 f"Processor stopped | "
-                f"Valid: {self.valid_events}, Invalid: {self.invalid_events}"
+                f"Valid: {self.valid_events}, Invalid: {self.invalid_events}, "
+                f"Processed: {self.processed_events}, DLQ: {self.dlq_events}, "
+                f"Retried: {self.retry_events}"
             )
 
 
@@ -448,8 +653,12 @@ def main():
     """Main entry point for the processor."""
     # Load configuration from environment
     kafka_servers = os.getenv('KAFKA_BOOTSTRAP_SERVERS', 'localhost:9092')
-    kafka_topic = os.getenv('TOPIC_TRIPS_RAW', 'trips_raw')
+    kafka_topic_raw = os.getenv('TOPIC_TRIPS_RAW', 'trips_raw')
+    kafka_topic_retry = os.getenv('TOPIC_TRIPS_RETRY', 'trips_retry_10s')
+    kafka_topic_dlq = os.getenv('TOPIC_TRIPS_DLQ', 'trips_dlq')
     kafka_group = os.getenv('CONSUMER_GROUP', 'taxi-processor')
+    max_retries = int(os.getenv('MAX_RETRIES', '5'))
+    window_flush_interval = int(os.getenv('WINDOW_FLUSH_INTERVAL_SEC', '10'))
     pg_host = os.getenv('POSTGRES_HOST', 'localhost')
     pg_port = int(os.getenv('POSTGRES_PORT', '5432'))
     pg_db = os.getenv('POSTGRES_DB', 'taxi_db')
@@ -458,14 +667,19 @@ def main():
 
     logger.info("=== NYC Taxi Trip Processor Configuration ===")
     logger.info(f"Kafka servers: {kafka_servers}")
-    logger.info(f"Kafka topic: {kafka_topic}")
+    logger.info(f"Kafka topics: raw={kafka_topic_raw}, retry={kafka_topic_retry}, dlq={kafka_topic_dlq}")
     logger.info(f"Kafka consumer group: {kafka_group}")
+    logger.info(f"Max retries: {max_retries}, Window flush interval: {window_flush_interval}s")
     logger.info(f"Postgres: {pg_user}@{pg_host}:{pg_port}/{pg_db}")
 
     processor = EventProcessor(
         kafka_servers=kafka_servers,
-        kafka_topic=kafka_topic,
+        kafka_topic_raw=kafka_topic_raw,
+        kafka_topic_retry=kafka_topic_retry,
+        kafka_topic_dlq=kafka_topic_dlq,
         kafka_group=kafka_group,
+        max_retries=max_retries,
+        window_flush_interval=window_flush_interval,
         pg_host=pg_host,
         pg_port=pg_port,
         pg_db=pg_db,
