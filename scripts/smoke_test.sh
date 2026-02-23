@@ -61,7 +61,7 @@ sleep 2
 
 if command -v psql &> /dev/null; then
     echo "  Querying Postgres demand_1min table..."
-    PGPASSWORD=placeholder-password-change-me psql \
+    PGPASSWORD=Sep12345 psql \
         -h localhost \
         -U postgres \
         -d taxi_db \

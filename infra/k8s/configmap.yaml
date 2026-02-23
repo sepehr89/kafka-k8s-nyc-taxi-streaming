@@ -5,7 +5,7 @@ metadata:
   namespace: taxi-streaming
 data:
   # Kafka configuration
-  KAFKA_BOOTSTRAP_SERVERS: "kafka:9092"
+  KAFKA_BOOTSTRAP_SERVERS: "192.168.65.254:9092"
   TOPIC_TRIPS_RAW: "trips_raw"
   
   # Producer configuration
@@ -16,7 +16,8 @@ data:
   CONSUMER_GROUP: "taxi-processor"
   
   # Postgres configuration
-  POSTGRES_HOST: "postgres"
-  POSTGRES_PORT: "5432"
+  # Postgres runs on the host via Docker Compose and is exposed on port 55432
+  POSTGRES_HOST: "192.168.65.254"
+  POSTGRES_PORT: "55432"
   POSTGRES_DB: "taxi_db"
   POSTGRES_USER: "postgres"

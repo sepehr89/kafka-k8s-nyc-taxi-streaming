@@ -62,16 +62,22 @@ For a more detailed architecture description, see [docs/architecture.md](docs/ar
 
 ### Deploy to kind Cluster (5 minutes)
 
-```bash
-# One-command deploy (includes all steps):
-make deploy
+1. **Create `.env` file** (password configuration):
+   ```bash
+   echo 'POSTGRES_PASSWORD=Sep12345' > .env
+   ```
 
-# Or step-by-step:
-./scripts/setup_kind.sh      # Create kind cluster
-./scripts/deploy_infra.sh    # Deploy Kafka & Postgres via Docker Compose
-./scripts/deploy_apps.sh     # Build & deploy producer/processor
-./scripts/smoke_test.sh      # Verify deployment
-```
+2. **Deploy**:
+   ```bash
+   # One-command deploy (includes all steps):
+   make deploy
+
+   # Or step-by-step:
+   ./scripts/setup_kind.sh      # Create kind cluster
+   ./scripts/deploy_infra.sh    # Deploy Kafka & Postgres via Docker Compose (reads .env)
+   ./scripts/deploy_apps.sh     # Build & deploy producer/processor
+   ./scripts/smoke_test.sh      # Verify deployment
+   ```
 
 ### Run the Data Pipeline
 
@@ -92,7 +98,7 @@ kubectl logs -n taxi-streaming -f deployment/processor
 # Port-forward to Postgres
 kubectl port-forward -n taxi-streaming svc/postgres-postgresql 5432:5432 &
 
-# Connect to database (password: placeholder-password-change-me)
+# Connect to database (use password from .env)
 psql -h localhost -U postgres -d taxi_db -c \
   "SELECT window_start, pickup_zone_id, trip_count FROM demand_1min ORDER BY window_start DESC LIMIT 10;"
 ```
@@ -159,13 +165,17 @@ pipenv run python app.py
 ```bash
 cd processor
 pipenv install
+
+# Load password from .env (or set manually)
+export $(cat ../.env | xargs)
+
 KAFKA_BOOTSTRAP_SERVERS=localhost:9092 \
 TOPIC_TRIPS_RAW=trips_raw \
 CONSUMER_GROUP=taxi-processor \
 POSTGRES_HOST=localhost \
 POSTGRES_DB=taxi_db \
 POSTGRES_USER=postgres \
-POSTGRES_PASSWORD=password \
+POSTGRES_PASSWORD=$POSTGRES_PASSWORD \
 pipenv run python app.py
 ```
 
@@ -180,6 +190,36 @@ cd processor && pipenv install && pipenv run python -m unittest discover tests
 ```
 
 ## Configuration
+
+### PostgreSQL Password (via .env)
+
+**⚠️ Important:** The Postgres password is managed via a `.env` file at the repository root.
+
+1. **Create or edit `.env`** at the repo root:
+   ```bash
+   # .env (repository root)
+   POSTGRES_PASSWORD=your-secure-password-here
+   ```
+
+2. **Where the password is used:**
+   - **Docker Compose** (`infra/docker-compose.kafka-postgres.yml`): Sets Postgres container password
+   - **Kubernetes Secret** (`taxi-secrets`): Created by `scripts/deploy_infra.sh` from `.env`
+   - **Local development**: Pass as environment variable when running producer/processor locally
+
+3. **Running deployment scripts:**
+   ```bash
+   # deploy_infra.sh reads POSTGRES_PASSWORD from .env automatically
+   ./scripts/deploy_infra.sh
+   ```
+
+4. **For local development:**
+   ```bash
+   # Explicitly set when running apps locally
+   cd producer
+   POSTGRES_PASSWORD=your-password pipenv run python app.py
+   ```
+
+**Security note:** Never commit `.env` to version control. Add it to `.gitignore` (already included in this repo).
 
 ### Environment Variables
 
@@ -197,12 +237,14 @@ cd processor && pipenv install && pipenv run python -m unittest discover tests
 - `POSTGRES_PORT` (default: `5432`)
 - `POSTGRES_DB` (default: `taxi_db`)
 - `POSTGRES_USER` (default: `postgres`)
-- `POSTGRES_PASSWORD` (default: `password`)
+- `POSTGRES_PASSWORD` (default: `password`) – **set via `.env` file**
 
 ### Kubernetes ConfigMap & Secrets
 
-- **ConfigMap**: `infra/k8s/configmap.yaml` – non-sensitive env vars
-- **Secret**: `infra/k8s/secret.yaml` – Postgres password (PLACEHOLDER: change before production)
+- **ConfigMap**: `infra/k8s/configmap.yaml` – non-sensitive env vars (Kafka bootstrap servers, database host/port, topics)
+- **Secret**: `taxi-secrets` – Postgres password created from `.env` by `scripts/deploy_infra.sh`
+  - Automatically created during `./scripts/deploy_infra.sh`
+  - Mounted into producer and processor pods
 
 ## Data Flow
 
