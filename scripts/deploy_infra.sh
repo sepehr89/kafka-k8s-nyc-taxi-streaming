@@ -8,6 +8,13 @@ set -e
 
 NAMESPACE="taxi-streaming"
 
+# Load environment variables from .env if present (exports variables)
+if [ -f ".env" ]; then
+    set -a
+    . .env
+    set +a
+fi
+
 echo "====================================="
 echo "Deploying infrastructure"
 echo "====================================="
@@ -39,6 +46,17 @@ echo "✓ Docker Compose stack started"
 
 # Wait a bit for services to be healthy
 sleep 3
+
+# Create or update Kubernetes secret for Postgres password from .env
+if [ -n "${POSTGRES_PASSWORD:-}" ]; then
+    echo "Creating/patching taxi-secrets Secret from .env..."
+    kubectl create secret generic taxi-secrets \
+        --from-literal=POSTGRES_PASSWORD="$POSTGRES_PASSWORD" \
+        -n "$NAMESPACE" --dry-run=client -o yaml | kubectl apply -f -
+    echo "✓ Secret created/patched"
+else
+    echo "WARNING: .env not found or POSTGRES_PASSWORD not set; skipping secret creation"
+fi
 
 # Create/patch ConfigMap so apps in kind cluster can reach host.docker.internal
 echo "Creating/patching taxi-config ConfigMap..."

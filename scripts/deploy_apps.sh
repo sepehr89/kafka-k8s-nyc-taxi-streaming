@@ -62,7 +62,9 @@ echo ""
 echo "✓ Applications deployed successfully"
 echo ""
 echo "Waiting for pods to be ready..."
-kubectl wait --for=condition=ready pod -l app in (producer,processor) -n "$NAMESPACE" --timeout=120s || true
+# Wait for producer and processor pods separately to avoid shell parsing issues
+kubectl wait --for=condition=ready pod -l app=producer -n "$NAMESPACE" --timeout=120s || true
+kubectl wait --for=condition=ready pod -l app=processor -n "$NAMESPACE" --timeout=120s || true
 
 echo ""
 echo "Pod status:"
