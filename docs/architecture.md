@@ -6,42 +6,8 @@ The NYC Taxi Streaming Pipeline is a real-time event processing system designed 
 
 ### Deployment Model: Docker Compose + Kubernetes (kind)
 
-```
-┌──────────────────────────────────────────────────────────────────────┐
-│                        HOST MACHINE                                   │
-│  ┌────────────────────────────────────────────────────────────────┐  │
-│  │        Docker Compose: Infrastructure                          │  │
-│  │  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐          │  │
-│  │  │   Zookeeper  │  │    Kafka     │  │ PostgreSQL   │          │  │
-│  │  │              │  │              │  │              │          │  │
-│  │  │ :2181        │  │ :9092        │  │ :55432       │          │  │
-│  │  └──────────────┘  └──────────────┘  └──────────────┘          │  │
-│  │       Topics:                                                   │  │
-│  │       - trips_raw      (raw events)                            │  │
-│  │       - trips_retry_10s (transient failures)                   │  │
-│  │       - trips_dlq      (validation failures)                   │  │
-│  └────────────────────────────────────────────────────────────────┘  │
-│                               ▲                                        │
-│                               │ (host.docker.internal)                │
-│                               │                                       │
-│  ┌────────────────────────────┼────────────────────────────────────┐  │
-│  │        kind Cluster (Kubernetes)                               │  │
-│  │                            │                                    │  │
-│  │  ┌──────────────────┐     │   ┌──────────────────┐             │  │
-│  │  │     Producer     │     │   │    Processor     │             │  │
-│  │  │  (in Pod)        │─────┼──>│  (in Pod)        │             │  │
-│  │  │                  │     │   │                  │             │  │
-│  │  └──────────────────┘     │   └──────────────────┘             │  │
-│  │                           │          │                         │  │
-│  │      Reads CSV            │          │ (writes aggregates)    │  │
-│  │                           │          │                         │  │
-│  │  trip_raw topic ◄─────────┘          │                         │  │
-│  │  retry topic  ◄──────────────────────┘                         │  │
-│  │  dlq topic    ◄──────────────────────┘                         │  │
-│  │                                                                 │  │
-│  └─────────────────────────────────────────────────────────────────┘  │
-└──────────────────────────────────────────────────────────────────────┘
-```
+![data_pipeline_details](data_pipeline_details.png)
+
 
 ### High-Level Data Flow
 
@@ -253,7 +219,7 @@ CSV File / Synthetic Events
   demand_1min table
        │
        └──────> SELECT queries for real-time metrics
-```│   Processor 1   │  (or multiple instances)
+│   Processor 1   │  (or multiple instances)
 │   - Validate    │
 │   - Aggregate   │
 │   - Batch       │

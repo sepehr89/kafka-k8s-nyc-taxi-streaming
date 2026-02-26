@@ -61,12 +61,22 @@ sleep 2
 
 if command -v psql &> /dev/null; then
     echo "  Querying Postgres demand_1min table..."
-    PGPASSWORD=Sep12345 psql \
-        -h localhost \
-        -U postgres \
-        -d taxi_db \
-        -c "SELECT COUNT(*) as row_count FROM demand_1min LIMIT 1;" \
-        2>/dev/null || echo "  (Could not connect to Postgres)"
+    # Load password from .env file (never hardcode passwords!)
+    if [ ! -f ../.env ]; then
+        echo "  ✗ .env file not found - cannot read POSTGRES_PASSWORD"
+    else
+        source ../.env
+        if [ -z "$POSTGRES_PASSWORD" ]; then
+            echo "  ✗ POSTGRES_PASSWORD not set in .env file"
+        else
+            PGPASSWORD="$POSTGRES_PASSWORD" psql \
+                -h localhost \
+                -U postgres \
+                -d taxi_db \
+                -c "SELECT COUNT(*) as row_count FROM demand_1min LIMIT 1;" \
+                2>/dev/null || echo "  (Could not connect to Postgres)"
+        fi
+    fi
 else
     echo "  (psql not available, skipping Postgres check)"
 fi

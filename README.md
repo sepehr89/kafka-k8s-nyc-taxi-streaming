@@ -11,29 +11,8 @@ This repository demonstrates a modern event-driven architecture for real-time da
 - **Storage**: Writes minute-level demand metrics (trip counts per zone) to PostgreSQL using idempotent overwrites
 - **Orchestration**: Applications run on Kubernetes (kind); infrastructure (Kafka, PostgreSQL) runs via Docker Compose on the host
 
-```
-┌─────────────────────────────────────────────────────────┐
-│  Docker Compose (Host): Kafka, PostgreSQL, Zookeeper   │
-├─────────────────────────────────────────────────────────┤
-│                    host.docker.internal                 │
-│              (accessible from kind pods)                │
-└────────────────────┬────────────────────────────────────┘
-                     │
-        ┌────────────┴────────────┐
-        │                         │
-┌───────▼─────────┐      ┌────────▼──────────┐
-│    Producer     │      │    Processor      │
-│  (in kind pod)  │──┬──>│  (in kind pod)    │
-└─────────────────┘  │   └────────┬──────────┘
-                     │            │
-                  Kafka Topics:    │
-                  - trips_raw      │
-                  - trips_retry    │
-                  - trips_dlq      │
-                     │            │
-                     └────────────┴──────> PostgreSQL (host via docker-compose)
-                                          demand_1min table (idempotent overwrites)
-```
+![data pipe line high level](/docs/data_pipeline_high_level.png)
+
 
 For a more detailed architecture description, see [docs/architecture.md](docs/architecture.md).
 
@@ -74,7 +53,7 @@ For a more detailed architecture description, see [docs/architecture.md](docs/ar
 4. **PostgreSQL**: Metrics storage
    - Table: `demand_1min(window_start, pickup_zone_id, trip_count, updated_at)`
    - Deployed via Docker Compose (Bitnami image)
-   - Idempotent upsert: `ON CONFLICT ... DO UPDATE SET trip_count = EXCLUDED.trip_count` (overwrite, not increment)
+   - Idempotent upsert: `ON CONFLICT ... DO UPDATE SET trip_count = EXCLUDED.trip_count` (overwrite absolute values, not increment)
 
 ## Quick Start
 
@@ -99,7 +78,7 @@ For a more detailed architecture description, see [docs/architecture.md](docs/ar
 
    # Or step-by-step:
    ./scripts/setup_kind.sh      # Create kind cluster
-   ./scripts/deploy_infra.sh    # Start Docker Compose (Kafka, Postgres) on host + create K8s secret from .env
+   ./scripts/deploy_infra.sh    # Deploy Kafka & Postgres via Docker Compose (host) + create K8s secret from .env
    ./scripts/deploy_apps.sh     # Build images & deploy producer/processor to kind
    ./scripts/smoke_test.sh      # Verify deployment
    ```
@@ -120,10 +99,8 @@ kubectl logs -n taxi-streaming -f deployment/processor
 
 **Terminal 3: Query Results**
 ```bash
-# Port-forward to Postgres (runs on host via Docker Compose)
-kubectl port-forward -n taxi-streaming svc/postgres-postgresql 5432:5432 &
-
-# Connect to database (use password from .env)
+# Postgres runs on host via Docker Compose (not in K8s)
+# Connect directly to localhost:5432
 psql -h localhost -U postgres -d taxi_db -c \
   "SELECT window_start, pickup_zone_id, trip_count FROM demand_1min ORDER BY window_start DESC LIMIT 10;"
 ```
@@ -131,13 +108,11 @@ psql -h localhost -U postgres -d taxi_db -c \
 ### Query Processed Results
 
 ```bash
-# Option 1: Port-forward and query via psql
-kubectl port-forward -n taxi-streaming svc/postgres-postgresql 5432:5432 &
+# Postgres runs on host via Docker Compose on port 5432
+# Connect directly to localhost (no kubectl port-forward needed)
 psql -h localhost -U postgres -d taxi_db
 
-# Option 2: Query directly from command line
-kubectl port-forward -n taxi-streaming svc/postgres-postgresql 5432:5432 > /dev/null 2>&1 &
-sleep 2
+# Or query directly from command line:
 psql -h localhost -U postgres -d taxi_db -c "SELECT window_start, pickup_zone_id, trip_count FROM demand_1min ORDER BY window_start DESC LIMIT 10;"
 ```
 
@@ -297,7 +272,7 @@ cd processor && pipenv install && pipenv run python -m unittest discover tests
 
 4. **Storage** (Postgres)
    - Table: `demand_1min(window_start TIMESTAMP, pickup_zone_id INT, trip_count INT, updated_at TIMESTAMP)`
-   - Upsert logic: on conflict, increment trip_count and update timestamp
+   - Upsert logic: on conflict, overwrite trip_count with the new value (idempotent: `SET trip_count = EXCLUDED.trip_count`)
    - Supports replaying events (idempotent via unique constraint)
 
 ## Reliability & Failure Handling
@@ -381,8 +356,7 @@ docker exec -it kafka kafka-console-consumer --bootstrap-server localhost:9092 \
 ### Query Postgres for Aggregated Metrics
 
 ```bash
-# Connect to Postgres
-kubectl port-forward -n taxi-streaming svc/postgres-postgresql 5432:5432 &
+# Postgres runs on host via Docker Compose (no K8s port-forward needed)
 psql -h localhost -U postgres -d taxi_db
 
 # Query demand metrics
@@ -456,7 +430,7 @@ kafka-k8s-nyc-taxi-streaming/
 │       └── processor-service.yaml      # Processor Service
 ├── scripts/
 │   ├── setup_kind.sh          # Create kind cluster
-│   ├── deploy_infra.sh        # Deploy Kafka & Postgres via Helm
+│   ├── deploy_infra.sh        # Deploy Kafka & Postgres via Docker Compose (host) + create K8s secret from .env
 │   ├── deploy_apps.sh         # Build & deploy apps
 │   ├── smoke_test.sh          # Verify deployment
 │   └── teardown.sh            # Clean up
@@ -511,4 +485,4 @@ For questions or issues:
 
 ---
 
-**Built with**: Python 3.11, Kafka (Confluent), PostgreSQL, Kubernetes (kind), Helm
+**Built with**: Python 3.11, Kafka (Confluent), PostgreSQL, Kubernetes (kind), Docker Compose
